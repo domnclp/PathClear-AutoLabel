@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+
+# upstream CVAT clone (has its own repo)
+cvat/
+
+# image data
+pool/
+inbox/
+done/
+split/
