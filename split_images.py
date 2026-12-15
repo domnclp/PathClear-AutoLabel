@@ -50,7 +50,7 @@ def main():
     ap.add_argument("--src", default=str(here / "pool"))
     ap.add_argument("--out", default=str(here / "split"))
     ap.add_argument("--n", type=int, default=100, help="how many frames to pick")
-    ap.add_argument("--drop", type=float, default=0.2,
+    ap.add_argument("--drop", type=float, default=0.4,
                     help="fraction of lowest-quality frames to drop first")
     ap.add_argument("--ratios", type=float, nargs=3, default=[60, 30, 10],
                     metavar=("TRAIN", "TEST", "VAL"))

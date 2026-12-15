@@ -1,11 +1,12 @@
 """
-Pick the N frames most worth annotating from a big folder.
+Pick up to N frames most worth annotating from a big folder.
 
 Paste your frames (e.g. 500) into the `pool` folder, then run this script (or
 double-click select_images.bat). It will:
 
   1. Score every frame for sharpness (blur) and exposure (too dark / washed out).
-  2. Drop the worst --drop fraction (default 20%) on those scores.
+  2. Drop every badly exposed frame and the blurriest --drop fraction
+     (default 40%). These never come back, even if --n asks for more.
   3. From what is left, pick the N most different scenes, so 30 near-identical
      frames of one street corner count once (farthest-point sampling on
      ResNet-18 image features).
@@ -30,12 +31,21 @@ from torchvision.models import ResNet18_Weights, resnet18
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 DARK, BRIGHT = 40, 215  # mean gray level outside this range = bad exposure
+# shortcut: tuned on the binondo pool (junk < 60, sharp >= 150); re-check on a new camera.
+MIN_DETAIL = 60  # Laplacian variance at 320 px wide
 
 
 def quality(img):
-    """(bad_exposure, sharpness) for a PIL image."""
-    gray = np.asarray(img.convert("L").resize((640, round(640 * img.height / img.width))))
-    sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
+    """(bad_exposure, sharpness) for a PIL image. Sharpness is the share of
+    fine detail an extra blur removes (near 0 = already blurry), so a sharp
+    plain wall beats a smeared busy street; plain Laplacian variance did not.
+    The 320 px downscale averages away sensor noise that would look sharp."""
+    small = img.convert("L").resize((320, round(320 * img.height / img.width)), Image.BOX)
+    gray = np.asarray(small, np.float64)
+    detail = cv2.Laplacian(gray, cv2.CV_64F).var()
+    reblurred = cv2.Laplacian(cv2.GaussianBlur(gray, (0, 0), 2), cv2.CV_64F).var()
+    # Below MIN_DETAIL only noise is left (finger on lens, smeared frame) and the ratio lies.
+    sharpness = 1 - reblurred / detail if detail >= MIN_DETAIL else 0.0
     return not (DARK <= gray.mean() <= BRIGHT), sharpness
 
 
@@ -54,7 +64,7 @@ def farthest_points(feats, n):
 
 
 def pick_best(paths, n, drop):
-    """The n sharpest, best-exposed, most varied images in paths, in name order."""
+    """Up to n sharp, well-exposed, varied images from paths, in name order."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     weights = ResNet18_Weights.DEFAULT
     model = resnet18(weights=weights)
@@ -88,13 +98,19 @@ def pick_best(paths, n, drop):
     feats = np.concatenate(feats)
     feats /= np.linalg.norm(feats, axis=1, keepdims=True)
 
-    # Well-exposed before badly exposed, then sharpest first.
-    order = sorted(range(len(good)), key=lambda i: (scores[i][0], -scores[i][1]))
-    keep = order[:max(n, round(len(order) * (1 - drop)))]
+    # Hard cut: badly exposed frames and the blurriest `drop` share never pass,
+    # however large n is. Sharpest first so farthest_points starts from the best.
+    order = sorted(range(len(good)), key=lambda i: -scores[i][1])
+    keep = [i for i in order[:round(len(order) * (1 - drop))] if not scores[i][0]]
+    if not keep:
+        return []
     picks = [keep[i] for i in farthest_points(feats[keep], n)]
     n_bad = sum(s[0] for s in scores)
     print(f"Dropped {len(good) - len(keep)} blurry/badly exposed frames "
           f"({n_bad} badly exposed). Picked {len(picks)}.")
+    if len(picks) < n:
+        print(f"NOTE: only {len(keep)} frames passed the quality check, fewer than the "
+              f"{n} asked for. Lower --drop to let more through.")
     return [good[i] for i in sorted(picks)]
 
 
@@ -104,7 +120,7 @@ def main():
     ap.add_argument("--src", default=str(here / "pool"))
     ap.add_argument("--out", default=str(here / "inbox"))
     ap.add_argument("--n", type=int, default=100, help="how many frames to pick")
-    ap.add_argument("--drop", type=float, default=0.2,
+    ap.add_argument("--drop", type=float, default=0.4,
                     help="fraction of lowest-quality frames to drop first")
     args = ap.parse_args()
 
