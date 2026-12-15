@@ -4,12 +4,13 @@ PathClear auto-labeler for self-hosted CVAT.
 Paste images into the `inbox` folder, then run this script (or double-click
 run_autolabel.bat). It will:
 
-  1. Create the "PathClear" project in CVAT with the 12 PathClear polygon labels,
+  1. Create the "PathClear" project in CVAT with the 12 PathClear labels (type
+     "any": brush, polygon or any tool),
      or bring an existing project's labels in line with them.
   2. Split the images in `inbox` into CVAT tasks of --per-task images each.
   3. Run Mask2Former (Mapillary Vistas, semantic) on your GPU, convert its
-     65 classes to the PathClear classes, trace them into polygons, and upload
-     them to each task.
+     65 classes to the PathClear classes, and upload one brush mask per class
+     to each task.
   4. Move the finished images to `done/<task name>/`.
 
 Then open http://localhost:8080 and correct the masks.
@@ -30,7 +31,6 @@ import shutil
 import sys
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -40,12 +40,14 @@ import cvat_sdk.auto_annotation as cvataa
 import cvat_sdk.models as models
 from cvat_sdk import make_client
 from cvat_sdk.core.proxies.tasks import ResourceType
+from cvat_sdk.masks import encode_mask
 
 MODEL_ID = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
 PROJECT_NAME = "PathClear"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 
-# PathClear Class Set; list index = class ID. All are CVAT polygon labels.
+# PathClear Class Set; list index = class ID. CVAT labels are type "any" so
+# annotators can add polygons (or any tool) on top of the brush pre-labels.
 PATHCLEAR = [
     ("Background",      "#86704c"),
     ("Road",            "#804080"),
@@ -139,7 +141,7 @@ class Mask2FormerPathClear:
 
         # Function label IDs = PathClear class IDs 0..10.
         self.spec = cvataa.DetectionFunctionSpec(labels=[
-            cvataa.label_spec(name, i, type="polygon")
+            cvataa.label_spec(name, i, type="mask")
             for i, (name, _) in enumerate(PATHCLEAR)
         ])
 
@@ -156,30 +158,14 @@ class Mask2FormerPathClear:
             out = self.model(**inputs)
         seg = self.processor.post_process_semantic_segmentation(
             out, target_sizes=[img.size[::-1]])[0].cpu().numpy().astype(np.uint8)
-        return mask_to_polygons(self.lut[seg], self.min_pixels)
+        return mask_to_brush(self.lut[seg], self.min_pixels)
 
 
-def mask_to_polygons(pc_mask, min_pixels):
-    """Trace each class region's outline into a CVAT polygon.
-
-    Polygons can't have holes, so a region's outline also covers whatever sits
-    inside it. Smaller polygons get a higher z_order, so whatever fills a hole
-    is drawn (and exported) on top of the region around it.
-    """
-    found = []
-    for class_id in np.unique(pc_mask):
-        bitmap = (pc_mask == class_id).astype(np.uint8)
-        contours, _ = cv2.findContours(bitmap, cv2.RETR_EXTERNAL,
-                                       cv2.CHAIN_APPROX_SIMPLE)
-        for c in contours:
-            area = cv2.contourArea(c)
-            c = cv2.approxPolyDP(c, 1.0, True)
-            if area < min_pixels or len(c) < 3:
-                continue
-            found.append((area, int(class_id), c.reshape(-1).astype(float).tolist()))
-    found.sort(key=lambda f: -f[0])
-    return [cvataa.polygon(class_id, points, z_order=z)
-            for z, (_, class_id, points) in enumerate(found)]
+def mask_to_brush(pc_mask, min_pixels):
+    """One CVAT brush mask per class, pixel-exact: no outline tracing, no overlaps."""
+    return [cvataa.mask(int(class_id), encode_mask(pc_mask == class_id))
+            for class_id in np.unique(pc_mask)
+            if np.count_nonzero(pc_mask == class_id) >= min_pixels]
 
 
 def ensure_project(client):
@@ -190,12 +176,12 @@ def ensure_project(client):
             # missing ones, sets color and type); extra labels are left alone.
             have = {lbl.name: lbl.id for lbl in p.get_labels()}
             p.update(models.PatchedProjectWriteRequest(labels=[
-                models.PatchedLabelRequest(name=name, color=color, type="polygon",
+                models.PatchedLabelRequest(name=name, color=color, type="any",
                                            **({"id": have[name]} if name in have else {}))
                 for name, color in wanted.items()]))
             return p
     print(f"Creating project '{PROJECT_NAME}' with the {len(wanted)} PathClear labels...")
-    labels = [models.PatchedLabelRequest(name=name, color=color, type="polygon")
+    labels = [models.PatchedLabelRequest(name=name, color=color, type="any")
               for name, color in wanted.items()]
     return client.projects.create(
         spec=models.ProjectWriteRequest(name=PROJECT_NAME, labels=labels))
