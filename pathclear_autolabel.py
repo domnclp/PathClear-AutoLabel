@@ -148,7 +148,11 @@ class Mask2FormerPathClear:
     @torch.no_grad()
     def detect(self, context, image):
         img = image.convert("RGB")
-        inputs = self.processor(images=img, return_tensors="pt").to(self.device)
+        # The checkpoint's default squashes every image to 384x384 and misses
+        # cars and poles; run at native size, keeping aspect, capped for big frames.
+        size = {"shortest_edge": min(min(img.size), 1024), "longest_edge": 2048}
+        inputs = self.processor(images=img, size=size,
+                                return_tensors="pt").to(self.device)
         if self.fp16:
             with torch.autocast("cuda", dtype=torch.float16):
                 out = self.model(**inputs)
