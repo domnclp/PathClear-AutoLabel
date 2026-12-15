@@ -9,8 +9,9 @@ run_autolabel.bat). It will:
      or bring an existing project's labels in line with them.
   2. Split the images in `inbox` into CVAT tasks of --per-task images each.
   3. Run Mask2Former (Mapillary Vistas, semantic) on your GPU, convert its
-     65 classes to the PathClear classes, and upload one brush mask per class
-     to each task.
+     65 classes to the PathClear classes, straighten the edges of Road,
+     Sidewalk and Crosswalk (see straighten(); --no-straighten turns it off),
+     and upload one brush mask per class to each task.
   4. Move the finished images to `done/<task name>/`.
 
 Then open http://localhost:8080 and correct the masks.
@@ -34,6 +35,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image
+from scipy import ndimage
 from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation
 
 import cvat_sdk.auto_annotation as cvataa
@@ -64,6 +66,12 @@ PATHCLEAR = [
 PC_ID = {name: i for i, (name, _) in enumerate(PATHCLEAR)}
 # Human-only label (class ID 255, ignored in training); the model never outputs it.
 CVAT_LABELS = PATHCLEAR + [("Ignore", "#858585")]
+
+# Edge straightening (straighten()). Priority order: a later class owns the
+# line where it touches an earlier one (sidewalk sets the curb, crosswalk wins over road).
+STRAIGHT = ["Road", "Sidewalk", "Crosswalk"]
+ON_TOP = [PC_ID[n] for n in ("Person", "Vehicle", "Obstacle", "Uneven Pavement", "Stairs")]
+FILLABLE = [PC_ID[n] for n in ("Background", "Vegetation", "Boundary")]
 
 # Mapillary Vistas class name (lowercase) -> PathClear class name.
 # Anything not listed becomes Background and is reported at startup.
@@ -112,7 +120,7 @@ MAPILLARY_TO_PATHCLEAR = {
 class Mask2FormerPathClear:
     """CVAT auto-annotation function: one mask shape per PathClear class."""
 
-    def __init__(self, fp16=False, min_pixels=50):
+    def __init__(self, fp16=False, min_pixels=50, straighten=True):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         if self.device == "cpu":
             print("WARNING: PyTorch cannot see your GPU. This will be very slow.\n"
@@ -121,6 +129,7 @@ class Mask2FormerPathClear:
             print(f"Using GPU: {torch.cuda.get_device_name(0)}")
         self.fp16 = fp16 and self.device == "cuda"
         self.min_pixels = min_pixels
+        self.straighten = straighten
 
         print("Loading Mask2Former (first run downloads ~870 MB)...")
         self.processor = AutoImageProcessor.from_pretrained(MODEL_ID)
@@ -162,7 +171,90 @@ class Mask2FormerPathClear:
             out = self.model(**inputs)
         seg = self.processor.post_process_semantic_segmentation(
             out, target_sizes=[img.size[::-1]])[0].cpu().numpy().astype(np.uint8)
-        return mask_to_brush(self.lut[seg], self.min_pixels)
+        pc = self.lut[seg]
+        return mask_to_brush(straighten(pc) if self.straighten else pc, self.min_pixels)
+
+
+def straighten(pc, tol_frac=0.01, min_frac=0.10, gap_frac=0.04):
+    """Real sidewalks, roads and crosswalks have straight edges; the model's are wavy.
+
+    Road and Sidewalk get straight left/right sides (the far end stays as drawn),
+    Crosswalk all 4 edges. An edge stays wavy if it is shorter than min_frac of the
+    image height or strays more than tol_frac of the image width from its line.
+    A row whose edge is more than gap_frac of the width off the line keeps its
+    wavy edge: there the edge turned a corner or hit something, it isn't a bump.
+    """
+    h, w = pc.shape
+    lim = dict(tol=tol_frac * w, min_len=max(2, int(min_frac * h)), max_gap=gap_frac * w)
+    out = pc
+    for i, name in enumerate(STRAIGHT):
+        c = PC_ID[name]
+        owners = [PC_ID[n] for n in STRAIGHT[i + 1:]]
+        fill = FILLABLE + [PC_ID[n] for n in STRAIGHT[:i]]
+        out = _straighten_sides(out, c, owners, fill, **lim)
+        if name == "Crosswalk":  # top/bottom edges are the left/right of the transpose
+            out = _straighten_sides(out.T, c, owners, fill, **lim).T
+    return np.ascontiguousarray(out)
+
+
+def _straighten_sides(m, c, owners, fill, tol, min_len, max_gap):
+    """Straighten the left and right edge of every region of class c in m."""
+    m = m.copy()
+    w = m.shape[1]
+    labels, _ = ndimage.label(m == c)
+    # Edge points next to these are hidden by something on top, or set by another class.
+    hidden = np.isin(m, ON_TOP + owners)
+    cols = np.arange(w)
+    strays = np.zeros(m.shape, bool)
+    for k, sl in enumerate(ndimage.find_objects(labels), 1):
+        if sl is None or sl[0].stop - sl[0].start < min_len:
+            continue
+        rows = np.arange(sl[0].start, sl[0].stop)
+        comp = labels[rows] == k
+        on = comp.any(1)
+        rows, comp = rows[on], comp[on]
+        left = comp.argmax(1)
+        right = w - 1 - comp[:, ::-1].argmax(1)
+        ok_l = (left > 0) & ~hidden[rows, np.maximum(left - 1, 0)]
+        ok_r = (right < w - 1) & ~hidden[rows, np.minimum(right + 1, w - 1)]
+        lo = _fit_edge(rows, left, ok_l, tol, min_len, max_gap)
+        hi = _fit_edge(rows, right, ok_r, tol, min_len, max_gap)
+        crossed = lo > hi  # past where the two lines meet: keep the model's row
+        lo, hi = np.where(crossed, left, lo), np.where(crossed, right, hi)
+        if (lo == left).all() and (hi == right).all():
+            continue
+        L, R, lo, hi = left[:, None], right[:, None], lo[:, None], hi[:, None]
+        # Only the strip between the wavy edge and the line changes.
+        gap = ((cols >= lo) & (cols < L)) | ((cols > R) & (cols <= hi))
+        block = m[rows]
+        block[gap & np.isin(block, fill)] = c
+        m[rows] = block
+        strays[rows] |= comp & ((cols < lo) | (cols > hi))
+    # Class pixels outside a line take the class of the nearest other pixel,
+    # never one of the things standing on top (that would fatten a pole).
+    keep = ~strays & (m != c) & ~np.isin(m, ON_TOP)
+    if strays.any() and keep.any():
+        iy, ix = ndimage.distance_transform_edt(~keep, return_distances=False, return_indices=True)
+        m[strays] = m[iy[strays], ix[strays]]
+    return m
+
+
+def _fit_edge(rows, xs, ok, tol, min_len, max_gap):
+    """Per row: x of the straight line through the edge, or the wavy x where it doesn't apply."""
+    y, x = rows[ok], xs[ok]
+    if len(y) < min_len:
+        return xs
+    a, b = np.polyfit(y, x, 1)
+    r = np.abs(a * y + b - x)
+    good = r <= np.quantile(r, 0.8)
+    a, b = np.polyfit(y[good], x[good], 1)  # refit without the worst 20%: bumps, not the edge
+    # A few bumps are fine; if most of the edge strays, it really is curved.
+    if np.quantile(np.abs(a * y + b - x), 0.8) > tol:
+        return xs
+    line = np.rint(a * rows + b).astype(int)
+    # Only where the edge was seen, and (unless something stands on it) near the line.
+    use = (rows >= y.min()) & (rows <= y.max()) & (~ok | (np.abs(line - xs) <= max_gap))
+    return np.where(use, line, xs)
 
 
 def mask_to_brush(pc_mask, min_pixels):
@@ -206,6 +298,8 @@ def main():
                     help="half precision: less GPU memory, slightly different masks")
     ap.add_argument("--min-pixels", type=int, default=50,
                     help="drop a class from an image if it covers fewer pixels")
+    ap.add_argument("--no-straighten", action="store_true",
+                    help="keep the model's wavy road/sidewalk/crosswalk edges")
     args = ap.parse_args()
 
     inbox, done = Path(args.inbox), Path(args.done)
@@ -218,7 +312,8 @@ def main():
     user = os.environ.get("CVAT_USER") or input("CVAT username: ")
     password = os.environ.get("CVAT_PASS") or getpass.getpass("CVAT password: ")
 
-    function = Mask2FormerPathClear(fp16=args.fp16, min_pixels=args.min_pixels)
+    function = Mask2FormerPathClear(fp16=args.fp16, min_pixels=args.min_pixels,
+                                    straighten=not args.no_straighten)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
     batches = [images[i:i + args.per_task]
                for i in range(0, len(images), args.per_task)]

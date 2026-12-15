@@ -73,6 +73,8 @@ def build_command(opts):
                      "--job-size", num("job_size", 100)]
         if opts.get("fp16"):
             argv.append("--fp16")
+        if opts.get("straighten") is False:
+            argv.append("--no-straighten")
         return "Auto-label", argv, HERE
     if action == "cvat":
         return "Start CVAT", ["docker", "compose", "up", "-d"], HERE / "cvat"
@@ -234,6 +236,7 @@ PAGE = """<!DOCTYPE html>
   </details>
   <div class="hint" id="plan"></div>
   <label><input type="checkbox" id="fp16"> Half precision (if GPU runs out of memory)</label><br>
+  <label><input type="checkbox" id="straighten" checked> Straight edges for sidewalk, road and crosswalk</label><br>
   <button class="main" data-run="autolabel">Run auto-label</button>
 </section>
 
@@ -312,7 +315,8 @@ const OPTS = {
   split: () => ({n: pickN('split'), train: $('train').value, test: $('test').value, val: $('val').value}),
   cvat: () => ({}),
   autolabel: () => ({user: $('user').value, password: $('password').value, per_task: $('per_task').value,
-                     job_size: $('job_size').value, fp16: $('fp16').checked}),
+                     job_size: $('job_size').value, fp16: $('fp16').checked,
+                     straighten: $('straighten').checked}),
 };
 document.querySelectorAll('[data-run]').forEach(b =>
   b.onclick = () => post('/run', {action: b.dataset.run, ...OPTS[b.dataset.run]()}));
