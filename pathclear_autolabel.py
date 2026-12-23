@@ -11,7 +11,8 @@ run_autolabel.bat). It will:
   3. Run Mask2Former (Mapillary Vistas, semantic) on your GPU, convert its
      65 classes to the PathClear classes, straighten the edges of Road,
      Sidewalk and Crosswalk (see straighten(); --no-straighten turns it off),
-     and upload one brush mask per class to each task.
+     and upload one brush mask per class to each task. A second Mask2Former
+     (ADE20K) adds Stairs, which Mapillary has no class for.
   4. Move the finished images to `done/<task name>/`.
 
 Then open http://localhost:8080 and correct the masks.
@@ -45,6 +46,9 @@ from cvat_sdk.core.proxies.tasks import ResourceType
 from cvat_sdk.masks import encode_mask
 
 MODEL_ID = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
+# Second pass for Stairs only: ADE20K has stairs classes, Mapillary has none.
+ADE_MODEL_ID = "facebook/mask2former-swin-large-ade-semantic"
+ADE_STAIRS = {"stairs", "stairway", "step", "escalator"}
 PROJECT_NAME = "PathClear"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 
@@ -131,10 +135,13 @@ class Mask2FormerPathClear:
         self.min_pixels = min_pixels
         self.straighten = straighten
 
-        print("Loading Mask2Former (first run downloads ~870 MB)...")
-        self.processor = AutoImageProcessor.from_pretrained(MODEL_ID)
-        self.model = (Mask2FormerForUniversalSegmentation
-                      .from_pretrained(MODEL_ID).to(self.device).eval())
+        print("Loading Mask2Former (first run downloads 2 x ~870 MB)...")
+        self.processor, self.model = self._load(MODEL_ID)
+        self.ade_processor, self.ade_model = self._load(ADE_MODEL_ID)
+        self.stairs_ids = [int(i) for i, name in self.ade_model.config.id2label.items()
+                           if name.strip().lower() in ADE_STAIRS]
+        if not self.stairs_ids:
+            raise RuntimeError(f"{ADE_MODEL_ID} has none of the classes {ADE_STAIRS}")
 
         self.lut = np.zeros(256, dtype=np.uint8)
         unmapped = []
@@ -154,25 +161,49 @@ class Mask2FormerPathClear:
             for i, (name, _) in enumerate(PATHCLEAR)
         ])
 
+    def _load(self, model_id):
+        return (AutoImageProcessor.from_pretrained(model_id),
+                Mask2FormerForUniversalSegmentation
+                .from_pretrained(model_id).to(self.device).eval())
+
     @torch.no_grad()
     def detect(self, context, image):
         img = image.convert("RGB")
+        pc = self.lut[self._segment(self.processor, self.model, img)]
+        ade = self._segment(self.ade_processor, self.ade_model, img)
+        # Before straighten(): Stairs is ON_TOP, so straightening leaves it alone.
+        add_stairs(pc, np.isin(ade, self.stairs_ids))
+        return mask_to_brush(straighten(pc) if self.straighten else pc, self.min_pixels)
+
+    def _segment(self, processor, model, img):
         # The checkpoint's default squashes every image to 384x384 and misses
         # cars and poles; run at native size, keeping aspect, capped for big frames.
         size = {"shortest_edge": min(min(img.size), 1024), "longest_edge": 2048}
-        inputs = self.processor(images=img, size=size,
-                                return_tensors="pt").to(self.device)
+        inputs = processor(images=img, size=size, return_tensors="pt").to(self.device)
         if self.fp16:
             with torch.autocast("cuda", dtype=torch.float16):
-                out = self.model(**inputs)
+                out = model(**inputs)
             out.class_queries_logits = out.class_queries_logits.float()
             out.masks_queries_logits = out.masks_queries_logits.float()
         else:
-            out = self.model(**inputs)
-        seg = self.processor.post_process_semantic_segmentation(
+            out = model(**inputs)
+        return processor.post_process_semantic_segmentation(
             out, target_sizes=[img.size[::-1]])[0].cpu().numpy().astype(np.uint8)
-        pc = self.lut[seg]
-        return mask_to_brush(straighten(pc) if self.straighten else pc, self.min_pixels)
+
+
+def add_stairs(pc, stairs, max_boundary=0.5):
+    """Paint ADE20K's stairs into pc, in place.
+
+    ADE20K mistakes low walls and ledges along a sidewalk for steps; Mapillary
+    calls those Wall/Fence/Guard Rail (Boundary). Real stairs come out as
+    Building or Pedestrian Area. So a stairs blob that Mapillary sees as mostly
+    Boundary is dropped.
+    """
+    blobs, n = ndimage.label(stairs)
+    if n:
+        wall = ndimage.mean(pc == PC_ID["Boundary"], blobs, np.arange(1, n + 1))
+        stairs = np.isin(blobs, np.flatnonzero(np.asarray(wall) < max_boundary) + 1)
+    pc[stairs] = PC_ID["Stairs"]
 
 
 def straighten(pc, tol_frac=0.01, min_frac=0.10, gap_frac=0.04):

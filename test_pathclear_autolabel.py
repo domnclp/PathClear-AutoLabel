@@ -2,7 +2,7 @@
 import numpy as np
 from cvat_sdk.masks import encode_mask
 
-from pathclear_autolabel import PC_ID, mask_to_brush, straighten
+from pathclear_autolabel import PC_ID, add_stairs, mask_to_brush, straighten
 
 # A road with a car parked inside it, plus a speck below min_pixels.
 m = np.full((100, 100), PC_ID["Road"], np.uint8)
@@ -44,4 +44,14 @@ m[(y >= 80) & (y < 120) & (x >= 20) & (x < 180)] = C
 m[(y >= 74) & (y < 80) & (x >= 50) & (x < 70)] = C                  # bump on the top edge
 out = straighten(m)
 assert (out[y < 79] == R).all() and (out[(y >= 81) & (y < 119) & (x >= 21) & (x < 179)] == C).all()
+
+# Stairs: a blob over Building/Background is kept, one over a wall (Boundary) dropped.
+BG, ST = PC_ID["Background"], PC_ID["Stairs"]
+m = np.full((100, 100), BG, np.uint8)
+m[60:80, 50:100] = B                                                # low wall on the right
+st = np.zeros_like(m, bool)
+st[10:30, 10:30] = True                                             # real steps
+st[55:80, 50:100] = True                                            # wall misread as steps (80% Boundary)
+add_stairs(m, st)
+assert (m[10:30, 10:30] == ST).all() and not (m[50:100, 50:100] == ST).any()
 print("ok")

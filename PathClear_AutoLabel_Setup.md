@@ -90,6 +90,7 @@ CVAT Online's built-in "Automatic annotation" with Hugging Face models runs on C
 - **Mask2Former** ("Masked-attention Mask Transformer"), published by Bowen Cheng, Ishan Misra, Alexander Schwing, Alexander Kirillov and Rohit Girdhar at CVPR 2022. One architecture handles semantic, instance and panoptic segmentation.
 - **Mapillary Vistas** is a dataset of street-level photos labeled pixel by pixel, with 65 classes. Many of them overlap with PathClear's classes.
 - **Model used:** `facebook/mask2former-swin-large-mapillary-vistas-semantic` on Hugging Face. It is a semantic segmentation model with a Swin-Large backbone, and the weights file is about 866 MB.
+- **Second model, for Stairs only:** `facebook/mask2former-swin-large-ade-semantic` (same architecture, trained on ADE20K, 150 classes, also ~870 MB). Mapillary has no stairs class; ADE20K has `stairs`, `stairway`, `step` and `escalator`. Its pixels for those classes are painted as Stairs on top of the Mapillary result; everything else it predicts is ignored. Running two models roughly doubles the time per image.
 - **VRAM:** it should fit in 6 GB for one image at a time in full precision. If it runs out of memory, the script's `--fp16` flag switches to half precision.
 
 ### 2.4 Humans must review every image
@@ -118,6 +119,7 @@ The model makes mistakes, especially on Philippine scenes such as jeepneys, tric
                               ├─ 4. Upload images → CVAT task
                               ├─ 5. For each image: Mask2Former on RTX 3060
                               │        → 65 Mapillary classes → 10 PathClear classes
+                              │        → + Stairs from a 2nd Mask2Former (ADE20K)
                               │        → one mask shape per class → uploaded to the task
                               └─ 6. Move finished images to done\<task name>\
     │
@@ -314,7 +316,7 @@ pip show cvat-sdk
 The script downloads the model on its first run anyway. Doing it now separates download problems from CVAT problems:
 
 ```powershell
-python -c "from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation as M; n='facebook/mask2former-swin-large-mapillary-vistas-semantic'; AutoImageProcessor.from_pretrained(n); M.from_pretrained(n); print('model ok')"
+python -c "from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation as M; n='facebook/mask2former-swin-large-mapillary-vistas-semantic'; AutoImageProcessor.from_pretrained(n); M.from_pretrained(n); n='facebook/mask2former-swin-large-ade-semantic'; AutoImageProcessor.from_pretrained(n); M.from_pretrained(n); print('models ok')"
 ```
 
 The model is cached in `C:\Users\ALLAN\.cache\huggingface\`.
@@ -380,7 +382,7 @@ To redo a batch, delete the task in CVAT, move the images from `done\<task>\` ba
 | Obstacle | Pole, Utility Pole, Street Light, Traffic Sign Frame, Traffic Light, Traffic Sign (Back), Traffic Sign (Front), Trash Can, Bench, Bike Rack, Fire Hydrant, Junction Box, Mailbox, Phone Booth, Banner, Wheeled Slow, Ground Animal |
 | Vegetation | Vegetation, Terrain |
 | Uneven Pavement | Pothole, Manhole, Catch Basin (**tentative**: confirm with the team) |
-| Stairs | *(nothing; Mapillary has no stairs class)* |
+| Stairs | *(none in Mapillary)* — taken from the ADE20K model instead: Stairs, Stairway, Step, Escalator. A stairs patch that Mapillary sees as mostly Wall/Fence/Guard Rail is dropped (ADE20K misreads low walls and ledges as steps). |
 | Background | Sky, Building, Bridge, Tunnel, Mountain, Sand, Snow, Water, Billboard, CCTV Camera, Bird, Boat, Car Mount, Ego Vehicle, Unlabeled |
 
 **Choices the team should confirm:**
@@ -396,7 +398,7 @@ To redo a batch, delete the task in CVAT, move the images from `done\<task>\` ba
 
 The model will consistently get these wrong. Check every image for them:
 
-- [ ] **Stairs** are never predicted. Draw them by hand.
+- [ ] **Stairs** come from a general (non-street) model and are often missed or rough. Check every staircase and curb step.
 - [ ] **Uneven Pavement** is only predicted for potholes, manholes and catch basins. Draw cracked, broken or raised pavement by hand.
 - [ ] **Jeepneys and tricycles** may be partly missed or split. Make sure the whole vehicle is Vehicle.
 - [ ] **Motorcycle riders** must be Vehicle, not Person.
@@ -440,9 +442,9 @@ The model will consistently get these wrong. Check every image for them:
 ## 13. Notes for the thesis manuscript (Chapter 3 – Methodology)
 
 - State that the segmentation labels were **model-assisted**: pre-labeled with Mask2Former (Swin-Large, trained on Mapillary Vistas), then **reviewed and corrected by human annotators** in CVAT. This is normal practice and should be stated openly.
-- Name the tools and versions: CVAT Community v2.85.0 (self-hosted), cvat-sdk 2.85.0, `facebook/mask2former-swin-large-mapillary-vistas-semantic`.
+- Name the tools and versions: CVAT Community v2.85.0 (self-hosted), cvat-sdk 2.85.0, `facebook/mask2former-swin-large-mapillary-vistas-semantic`, `facebook/mask2former-swin-large-ade-semantic` (Stairs only).
 - Include the class mapping table (Section 9) as a table or appendix.
-- **License:** the Mapillary Vistas dataset is licensed for **non-commercial / research use**. A thesis is research use. State this, and check the license again before any commercial use of PathClear.
+- **License:** the Mapillary Vistas dataset is licensed for **non-commercial / research use**. A thesis is research use. State this, and check the license again before any commercial use of PathClear. Check the ADE20K terms of use (Stairs model) the same way.
 - Cite Mask2Former: Cheng, B., Misra, I., Schwing, A. G., Kirillov, A., & Girdhar, R. (2022). *Masked-attention Mask Transformer for Universal Image Segmentation.* CVPR 2022. Verify the citation format against the team's style guide.
 
 ---
